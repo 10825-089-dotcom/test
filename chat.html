@@ -1,0 +1,411 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>みんなのチャット</title>
+  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      max-width: 760px;
+      margin: 0 auto;
+      padding: 20px;
+      color: #202124;
+      font: 16px/1.5 system-ui, sans-serif;
+    }
+    h1 { margin: 0 0 12px; }
+    .status { color: #555; margin-bottom: 16px; }
+    .controls, form { display: flex; gap: 8px; margin: 12px 0; }
+    input, button {
+      min-height: 42px;
+      padding: 8px 12px;
+      font: inherit;
+    }
+    input { min-width: 0; }
+    #name { width: 180px; }
+    #message { flex: 1; }
+    button { cursor: pointer; }
+    #messages {
+      height: 45vh;
+      min-height: 260px;
+      overflow-y: auto;
+      padding: 12px;
+      border: 1px solid #ccc;
+      border-radius: 8px;
+      background: #fafafa;
+    }
+    .message { margin: 0 0 10px; overflow-wrap: anywhere; }
+    .message time { color: #777; font-size: .85em; margin-right: 6px; }
+    #audios audio { display: block; width: 100%; margin: 8px 0; }
+    .hint { color: #666; font-size: .9em; }
+    @media (max-width: 520px) {
+      body { padding: 14px; }
+      .controls { flex-wrap: wrap; }
+      #name { flex: 1; }
+    }
+  </style>
+</head>
+<body>
+  <h1>みんなのチャット</h1>
+  <div id="status" class="status">接続準備中…</div>
+
+  <div class="controls">
+    <input id="name" maxlength="24" placeholder="名前" aria-label="名前">
+    <button id="micButton" type="button">マイクを有効化</button>
+    <button id="muteButton" type="button" disabled>ミュート</button>
+  </div>
+
+  <p class="hint">音声通話はマイクの許可が必要です。相手の音声が聞こえない場合は、ブラウザーの音声再生を確認してください。</p>
+
+  <div id="audios" aria-label="参加者の音声"></div>
+  <div id="messages" aria-live="polite"></div>
+
+  <form id="chatForm">
+    <input id="message" maxlength="1000" placeholder="メッセージを入力…" autocomplete="off">
+    <button type="submit">送信</button>
+  </form>
+
+  <script>
+    (() => {
+      const statusEl = document.getElementById("status");
+      const nameInput = document.getElementById("name");
+      const micButton = document.getElementById("micButton");
+      const muteButton = document.getElementById("muteButton");
+      const messageInput = document.getElementById("message");
+      const messagesEl = document.getElementById("messages");
+      const audiosEl = document.getElementById("audios");
+
+      nameInput.value = localStorage.getItem("chat-name") || "";
+
+      let peer;
+      let isHost = false;
+      let localStream = null;
+      let hostConn = null;
+      let joining = false;
+      let retryTimer = null;
+
+      const connections = new Map(); // ホストが管理する参加者との接続
+      const members = new Map();     // peer ID -> 表示名
+      const calls = new Map();       // peer ID -> 音声通話
+      const pendingCalls = [];
+
+      // 同じURLで開いた人は同じホストIDを使う。ルーム作成は不要。
+      function hashString(text) {
+        let hash = 2166136261;
+        for (let i = 0; i < text.length; i++) {
+          hash ^= text.charCodeAt(i);
+          hash = Math.imul(hash, 16777619);
+        }
+        return (hash >>> 0).toString(36);
+      }
+
+      const hostId = "chat-host-" +
+        hashString(location.origin + location.pathname);
+
+      function myName() {
+        return nameInput.value.trim() || "ゲスト";
+      }
+
+      function setStatus(text) {
+        statusEl.textContent = text;
+      }
+
+      function addMessage(name, text) {
+        const row = document.createElement("p");
+        row.className = "message";
+
+        const time = document.createElement("time");
+        time.textContent = new Date().toLocaleTimeString([], {
+          hour: "2-digit",
+          minute: "2-digit"
+        });
+
+        const who = document.createElement("strong");
+        who.textContent = name + ": ";
+
+        const body = document.createElement("span");
+        body.textContent = text;
+
+        row.append(time, who, body);
+        messagesEl.appendChild(row);
+        messagesEl.scrollTop = messagesEl.scrollHeight;
+      }
+
+      function updateRoster(roster) {
+        members.clear();
+        for (const person of roster) {
+          members.set(person.id, person.name || "ゲスト");
+        }
+        if (peer) members.set(peer.id, myName());
+
+        const others = Math.max(0, members.size - 1);
+        setStatus(
+          (isHost ? "あなたがホストです" : "ホストに接続しました") +
+          ` · 参加者 ${members.size} 人（あなたを含む）`
+        );
+
+        if (localStream) connectAudioPeers();
+      }
+
+      function rosterData() {
+        return Array.from(members, ([id, name]) => ({ id, name }));
+      }
+
+      function broadcastRoster() {
+        if (!isHost) return;
+        const data = { type: "roster", members: rosterData() };
+        for (const conn of connections.values()) {
+          if (conn.open) conn.send(data);
+        }
+        updateRoster(rosterData());
+      }
+
+      function handleChat(data, sourceConn = null) {
+        if (!data || data.type !== "chat") return;
+
+        if (isHost) {
+          addMessage(data.name || "ゲスト", data.text || "");
+          for (const conn of connections.values()) {
+            if (conn !== sourceConn && conn.open) conn.send(data);
+          }
+        } else {
+          addMessage(data.name || "ゲスト", data.text || "");
+        }
+      }
+
+      function handleHostConnection(conn) {
+        connections.set(conn.peer, conn);
+
+        conn.on("data", data => {
+          if (!data) return;
+
+          if (data.type === "hello") {
+            members.set(conn.peer, data.name || "ゲスト");
+            broadcastRoster();
+          } else if (data.type === "chat") {
+            handleChat(data, conn);
+          }
+        });
+
+        conn.on("close", () => {
+          connections.delete(conn.peer);
+          members.delete(conn.peer);
+          broadcastRoster();
+        });
+
+        conn.on("error", err => console.warn("接続エラー:", err));
+      }
+
+      function tryJoinHost() {
+        if (isHost || !peer || peer.destroyed || joining || hostConn?.open) return;
+        joining = true;
+
+        const conn = peer.connect(hostId, { reliable: true });
+        let opened = false;
+
+        conn.on("open", () => {
+          opened = true;
+          joining = false;
+          hostConn = conn;
+          conn.send({ type: "hello", name: myName() });
+          setStatus("ホストに接続しました。参加者情報を取得中…");
+        });
+
+        conn.on("data", data => {
+          if (!data) return;
+          if (data.type === "roster") updateRoster(data.members || []);
+          else if (data.type === "chat") handleChat(data);
+        });
+
+        conn.on("close", () => {
+          if (hostConn === conn) hostConn = null;
+          joining = false;
+          setStatus("ホストとの接続が切れました。再接続しています…");
+          scheduleJoin();
+        });
+
+        conn.on("error", err => {
+          joining = false;
+          if (!opened) scheduleJoin();
+          console.warn("ホスト接続エラー:", err);
+        });
+      }
+
+      function scheduleJoin() {
+        if (isHost || retryTimer) return;
+        retryTimer = setTimeout(() => {
+          retryTimer = null;
+          tryJoinHost();
+        }, 2500);
+      }
+
+      function showRemoteAudio(peerId, stream) {
+        let audio = document.getElementById("audio-" + peerId);
+        if (!audio) {
+          audio = document.createElement("audio");
+          audio.id = "audio-" + peerId;
+          audio.autoplay = true;
+          audio.playsInline = true;
+          audio.controls = true;
+          audiosEl.appendChild(audio);
+        }
+        audio.srcObject = stream;
+        audio.play().catch(() => {
+          // ブラウザーによっては、ユーザー操作後に再生が始まります。
+        });
+      }
+
+      function removeCall(peerId, call) {
+        if (calls.get(peerId) === call) calls.delete(peerId);
+        document.getElementById("audio-" + peerId)?.remove();
+      }
+
+      function handleIncomingCall(call) {
+        if (!localStream) {
+          pendingCalls.push(call);
+          return;
+        }
+        if (calls.has(call.peer)) return;
+
+        calls.set(call.peer, call);
+        call.answer(localStream);
+        call.on("stream", stream => showRemoteAudio(call.peer, stream));
+        call.on("close", () => removeCall(call.peer, call));
+        call.on("error", err => {
+          console.warn("通話エラー:", err);
+          removeCall(call.peer, call);
+        });
+      }
+
+      function connectAudioPeers() {
+        if (!peer || !localStream) return;
+
+        // 全員が同じルールで発信側を決め、通話の重複を防ぐ。
+        for (const [otherId] of members) {
+          if (otherId === peer.id || peer.id > otherId || calls.has(otherId)) continue;
+
+          const call = peer.call(otherId, localStream);
+          if (!call) continue;
+
+          calls.set(otherId, call);
+          call.on("stream", stream => showRemoteAudio(otherId, stream));
+          call.on("close", () => removeCall(otherId, call));
+          call.on("error", err => {
+            console.warn("通話エラー:", err);
+            removeCall(otherId, call);
+          });
+        }
+      }
+
+      function startPeer(id, hostCandidate) {
+        const p = id ? new Peer(id) : new Peer();
+        peer = p;
+
+        p.on("open", () => {
+          if (peer !== p) return;
+
+          if (hostCandidate) {
+            isHost = true;
+            members.set(p.id, myName());
+            setStatus("あなたがホストです。ほかの人の参加を待っています…");
+          } else {
+            isHost = false;
+            members.set(p.id, myName());
+            tryJoinHost();
+          }
+        });
+
+        p.on("connection", conn => {
+          if (isHost) handleHostConnection(conn);
+        });
+
+        p.on("call", handleIncomingCall);
+
+        p.on("error", err => {
+          console.warn("PeerJSエラー:", err);
+
+          if (hostCandidate && err.type === "unavailable-id") {
+            // すでにホストがいるので、通常IDで参加者として接続する。
+            p.destroy();
+            if (peer === p) startPeer(null, false);
+            return;
+          }
+
+          if (err.type === "peer-unavailable" && !isHost) {
+            joining = false;
+            scheduleJoin();
+          } else if (err.type !== "network" && err.type !== "server-error") {
+            setStatus("接続エラーが発生しました。ページを再読み込みしてください。");
+          }
+        });
+
+        p.on("disconnected", () => {
+          setStatus("シグナリングサーバーから切断されました。再接続中…");
+          if (!p.destroyed) p.reconnect();
+        });
+      }
+
+      nameInput.addEventListener("change", () => {
+        localStorage.setItem("chat-name", myName());
+        if (peer) members.set(peer.id, myName());
+        if (isHost) broadcastRoster();
+        else if (hostConn?.open) hostConn.send({ type: "hello", name: myName() });
+      });
+
+      document.getElementById("chatForm").addEventListener("submit", event => {
+        event.preventDefault();
+        const text = messageInput.value.trim();
+        if (!text || !peer) return;
+
+        const data = { type: "chat", name: myName(), text };
+        addMessage(data.name, data.text);
+
+        if (isHost) {
+          for (const conn of connections.values()) {
+            if (conn.open) conn.send(data);
+          }
+        } else if (hostConn?.open) {
+          hostConn.send(data);
+        } else {
+          addMessage("システム", "まだホストに接続されていません。");
+        }
+
+        messageInput.value = "";
+        messageInput.focus();
+      });
+
+      micButton.addEventListener("click", async () => {
+        try {
+          localStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          micButton.disabled = true;
+          micButton.textContent = "マイク使用中";
+          muteButton.disabled = false;
+
+          while (pendingCalls.length) handleIncomingCall(pendingCalls.shift());
+          connectAudioPeers();
+        } catch (err) {
+          console.error(err);
+          setStatus("マイクを使用できません。ブラウザーの権限設定を確認してください。");
+        }
+      });
+
+      muteButton.addEventListener("click", () => {
+        if (!localStream) return;
+        const track = localStream.getAudioTracks()[0];
+        if (!track) return;
+
+        track.enabled = !track.enabled;
+        muteButton.textContent = track.enabled ? "ミュート" : "ミュート解除";
+      });
+
+      if (!window.Peer) {
+        setStatus("PeerJSを読み込めませんでした。インターネット接続を確認してください。");
+      } else {
+        // ホストIDが空いていれば自分がホスト。使用中なら参加者として接続。
+        startPeer(hostId, true);
+      }
+    })();
+  </script>
+</body>
+</html>
