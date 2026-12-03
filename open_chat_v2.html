@@ -1,0 +1,203 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<title>全員集合リアルタイムチャット v2</title>
+<script src="https://unpkg.com/peerjs@1.5.2/dist/peerjs.min.js"></script>
+<style>
+  body { font-family: sans-serif; padding: 20px; max-width: 600px; margin: auto; background: #f0f2f5; }
+  .card { background: white; padding: 20px; border-radius: 10px; box-shadow: 0 2px 5px rgba(0,0,0,0.1); }
+  #status { font-weight: bold; padding: 8px; border-radius: 5px; background: #e3f2fd; color: #1565c0; margin-bottom: 10px; font-size: 14px; }
+  #log { border: 1px solid #ddd; height: 300px; overflow-y: scroll; padding: 10px; margin-bottom: 10px; background: #fafafa; border-radius: 5px; }
+  .msg-row { margin-bottom: 8px; }
+  .sys-msg { color: #888; font-size: 12px; font-style: italic; }
+  .name { font-weight: bold; color: #2e7d32; margin-right: 5px; }
+  .controls { display: flex; gap: 5px; }
+  input { padding: 10px; font-size: 16px; border: 1px solid #ccc; border-radius: 5px; }
+  #nameInput { width: 120px; }
+  #msgInput { flex: 1; }
+  button { padding: 10px 15px; font-size: 16px; background: #1976d2; color: white; border: none; border-radius: 5px; cursor: pointer; }
+  button:hover { background: #1565c0; }
+</style>
+</head>
+<body>
+
+<div class="card">
+  <h3>全員集合リアルタイムチャット v2</h3>
+  <div id="status">サーバーに接続中...</div>
+  <div id="log"></div>
+  <div class="controls">
+    <input type="text" id="nameInput" placeholder="名前" value="ゲスト">
+    <input type="text" id="msgInput" placeholder="メッセージを入力..." onkeypress="if(event.key==='Enter') sendMsg()">
+    <button onclick="sendMsg()">送信</button>
+  </div>
+</div>
+
+<script>
+const ROOM_ID = "global-chat-room-main-v2-9988";
+let peer = null;
+let isHost = false;
+let connections = [];
+let hostConn = null;
+
+// STUN + 無料TURNサーバー設定（Wi-Fiの壁を迂回するため）
+const peerConfig = {
+  config: {
+    iceServers: [
+      { urls: 'stun:stun.l.google.com:19302' },
+      { urls: 'stun:stun1.l.google.com:19302' },
+      {
+        urls: 'turn:openrelay.metered.ca:80',
+        username: 'openrelayproject',
+        credential: 'openrelayproject'
+      },
+      {
+        urls: 'turn:openrelay.metered.ca:443',
+        username: 'openrelayproject',
+        credential: 'openrelayproject'
+      },
+      {
+        urls: 'turn:openrelay.metered.ca:443?transport=tcp',
+        username: 'openrelayproject',
+        credential: 'openrelayproject'
+      }
+    ]
+  }
+};
+
+function addLog(html) {
+  const log = document.getElementById("log");
+  log.innerHTML += html;
+  log.scrollTop = log.scrollHeight;
+}
+
+function setStatus(text, color = "#1565c0", bg = "#e3f2fd") {
+  const st = document.getElementById("status");
+  st.innerText = text;
+  st.style.color = color;
+  st.style.background = bg;
+}
+
+// まずはホストとして起動を試みる
+function init() {
+  document.getElementById("nameInput").value = "ユーザー" + Math.floor(Math.random() * 900 + 100);
+  peer = new Peer(ROOM_ID, peerConfig);
+
+  peer.on('open', (id) => {
+    isHost = true;
+    updateHostStatus();
+    addLog('<div class="sys-msg">※あなたが部屋のホスト（親）になりました。他の人の参加を待っています...</div>');
+  });
+
+  // ホストとして他の人からの接続を受け入れる
+  peer.on('connection', (conn) => {
+    connections.push(conn);
+    updateHostStatus();
+
+    conn.on('data', (data) => {
+      // 全員に転送
+      broadcast(data);
+    });
+
+    conn.on('close', () => {
+      connections = connections.filter(c => c !== conn);
+      updateHostStatus();
+    });
+  });
+
+  // すでにホストが存在する場合はエラーになるのでゲストとして参加
+  peer.on('error', (err) => {
+    if (err.type === 'unavailable-id') {
+      peer.destroy();
+      joinAsGuest();
+    } else {
+      setStatus("エラー発生: " + err.type, "#c62828", "#ffebee");
+    }
+  });
+}
+
+function updateHostStatus() {
+  setStatus(`【ホスト稼働中】現在の参加人数: ${connections.length + 1}人`, "#2e7d32", "#e8f5e9");
+}
+
+// ゲストとしてホストに接続する
+function joinAsGuest() {
+  isHost = false;
+  setStatus("ホスト（部屋）を探して接続中...", "#ef6c00", "#fff3e0");
+  peer = new Peer(undefined, peerConfig);
+
+  peer.on('open', () => {
+    hostConn = peer.connect(ROOM_ID, { reliable: true });
+
+    // 10秒経っても繋がらない場合の警告
+    const timeout = setTimeout(() => {
+      if (!hostConn.open) {
+        setStatus("接続タイムアウト：Wi-Fiの制限で直接通信がブロックされている可能性があります", "#c62828", "#ffebee");
+      }
+    }, 10000);
+
+    hostConn.on('open', () => {
+      clearTimeout(timeout);
+      setStatus("接続完了！チャットに参加しました", "#2e7d32", "#e8f5e9");
+      const name = document.getElementById("nameInput").value;
+      hostConn.send({ type: 'sys', text: `${name} さんが入室しました` });
+    });
+
+    hostConn.on('data', (data) => {
+      renderMessage(data);
+    });
+
+    hostConn.on('close', () => {
+      setStatus("ホストが退出しました。再接続を試みています...", "#c62828", "#ffebee");
+      setTimeout(() => location.reload(), 2000);
+    });
+  });
+
+  peer.on('error', (err) => {
+    setStatus("ゲスト接続エラー: " + err.type, "#c62828", "#ffebee");
+  });
+}
+
+function broadcast(data) {
+  renderMessage(data);
+  connections.forEach(conn => {
+    if (conn.open) conn.send(data);
+  });
+}
+
+function renderMessage(data) {
+  if (data.type === 'sys') {
+    addLog(`<div class="sys-msg">${escapeHtml(data.text)}</div>`);
+  } else {
+    addLog(`<div class="msg-row"><span class="name">${escapeHtml(data.name)}:</span>${escapeHtml(data.text)}</div>`);
+  }
+}
+
+function sendMsg() {
+  const input = document.getElementById("msgInput");
+  const name = document.getElementById("nameInput").value.trim() || "名無し";
+  const text = input.value.trim();
+  if (!text) return;
+
+  const payload = { type: 'chat', name: name, text: text };
+
+  if (isHost) {
+    broadcast(payload);
+  } else if (hostConn && hostConn.open) {
+    hostConn.send(payload);
+  } else {
+    alert("まだサーバーに接続できていません！");
+    return;
+  }
+  input.value = "";
+}
+
+function escapeHtml(str) {
+  return str.replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
+}
+
+init();
+</script>
+
+</body>
+</html>
